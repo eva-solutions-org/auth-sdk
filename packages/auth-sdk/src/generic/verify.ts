@@ -5,6 +5,12 @@ import type { ClientIpForwardingOptions } from '../client-ip-forwarding'
 import { resolveClientIpForwarder } from '../client-ip-config'
 import { createHttpClient } from '../http-client'
 import { deduplicateRefresh } from '../refresh-dedup'
+import {
+  readBearerToken,
+  requestMode,
+  resolveNativeClients,
+  type NativeClientsOptions,
+} from '../native-client'
 import { isTransientVerifyFailure } from '../verify-failure'
 import type { EvaTokenPayload, EvaError, EvaSdkError } from '../types'
 import {
@@ -22,11 +28,23 @@ export type VerifyRequestOptions<TExtra extends Record<string, unknown>> = {
    * estado (30 s sin reintento) es por objeto de opción: declárala una vez, fuera del handler.
    */
   clientIpForwarding?: ClientIpForwardingOptions<Request>
+  /**
+   * Modo nativo, APAGADO por defecto: sin esta opción `X-Eva-Client` y `Authorization` se ignoran.
+   * Con ella, una petición con `X-Eva-Client: native` (sin `Origin` o con uno de `origins`; otro
+   * `Origin` devuelve 403) se verifica SOLO con `Authorization: Bearer`: no lee cookies, no
+   * refresca y no devuelve `newCookies`. Sin Bearer es `auth_required` (401); con el JWKS
+   * inaccesible, 503. Lanza si un origen de `origins` no es serializado.
+   */
+  nativeClients?: NativeClientsOptions
 }
 
 type VerifyResult<TExtra extends Record<string, unknown>> = {
   payload: EvaTokenPayload<TExtra>
   newCookies?: string[]
+  /** El access token que se verificó: el de la cookie, el recién renovado o el Bearer. */
+  accessToken: string
+  /** Por dónde llegó la sesión: cookies (con su auto-refresh) o `Authorization: Bearer`. */
+  transport: 'cookie' | 'bearer'
 }
 
 const client = createHttpClient()
@@ -71,6 +89,56 @@ export async function verifyRequest<
   }
 
   const messages = resolveErrorMessages(opts.errorMessages, getErrorMessages())
+
+  const mode = requestMode(resolveNativeClients(opts.nativeClients), (name) =>
+    request.headers.get(name),
+  )
+  if (mode === 'forbidden') {
+    return {
+      ok: false,
+      // `kind: 'sdk'`, no 'api': lo genera el SDK, Auth no rechazó nada (un consumidor que trata
+      // `api` como «Auth rechazó la sesión» no debe limpiar cookies por esto). El catálogo de
+      // reasons es cerrado: `token_invalid` + status 403.
+      error: {
+        kind: 'sdk',
+        reason: 'token_invalid',
+        message: messages.originNotAllowed,
+        status: 403,
+      } satisfies EvaSdkError,
+    }
+  }
+  if (mode === 'native') {
+    const bearer = readBearerToken(request.headers.get('authorization'))
+    if (bearer === undefined) {
+      return {
+        ok: false,
+        error: {
+          kind: 'sdk',
+          reason: 'auth_required',
+          message: messages.authRequired,
+          status: 401,
+        } satisfies EvaSdkError,
+      }
+    }
+    const verified = await verifyAccessToken<TExtra>(bearer, {
+      extraClaimsSchema: opts.extraClaimsSchema,
+    })
+    if (verified.ok) {
+      return {
+        ok: true,
+        data: {
+          payload: verified.data,
+          accessToken: bearer,
+          transport: 'bearer',
+        },
+      }
+    }
+    if (isTransientVerifyFailure(verified.error)) {
+      return { ok: false, error: unavailable() }
+    }
+    return { ok: false, error: verified.error }
+  }
+
   const cookieHeader = request.headers.get('cookie')
   const { accessToken, refreshToken } = readTokensFromCookies(cookieHeader)
 
@@ -78,7 +146,16 @@ export async function verifyRequest<
     const result = await verifyAccessToken<TExtra>(accessToken, {
       extraClaimsSchema: opts.extraClaimsSchema,
     })
-    if (result.ok) return { ok: true, data: { payload: result.data } }
+    if (result.ok) {
+      return {
+        ok: true,
+        data: {
+          payload: result.data,
+          accessToken,
+          transport: 'cookie',
+        },
+      }
+    }
     // No se pudo VERIFICAR (JWKS inaccesible): sin refresh, que gastaría una rotación sin motivo.
     if (isTransientVerifyFailure(result.error)) {
       return { ok: false, error: unavailable() }
@@ -164,6 +241,8 @@ export async function verifyRequest<
     data: {
       payload: verifyResult.data,
       newCookies: setTokenCookies(tokens),
+      accessToken: tokens.accessToken,
+      transport: 'cookie',
     },
   }
 }

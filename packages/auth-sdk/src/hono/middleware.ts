@@ -11,6 +11,12 @@ import type { ClientIpForwardingOptions } from '../client-ip-forwarding'
 import { resolveClientIpForwarder } from '../client-ip-config'
 import { createHttpClient } from '../http-client'
 import { deduplicateRefresh } from '../refresh-dedup'
+import {
+  readBearerToken,
+  requestMode,
+  resolveNativeClients,
+  type NativeClientsOptions,
+} from '../native-client'
 import { isDefinitiveRejection } from '../refresh-dedup'
 import { isTransientVerifyFailure } from '../verify-failure'
 import type { EvaTokenPayload } from '../types'
@@ -31,6 +37,14 @@ export type EvaAuthOptions<TExtra extends Record<string, unknown>> = {
    * IP, o ante cualquier fallo, el refresh sigue sin esos headers.
    */
   clientIpForwarding?: ClientIpForwardingOptions<Context>
+  /**
+   * Modo nativo, APAGADO por defecto: sin esta opción `X-Eva-Client` y `Authorization` se ignoran
+   * y todo sigue con cookies. Con ella, una petición con `X-Eva-Client: native` (sin `Origin` o
+   * con uno de `origins`; otro `Origin` es 403) se autentica SOLO con `Authorization: Bearer`: no
+   * lee cookies, no refresca y no escribe cookies. Sin Bearer, o con uno inválido o vencido, es
+   * 401; con el JWKS inaccesible, 503. Ver `evaAuthRoutes`.
+   */
+  nativeClients?: NativeClientsOptions
 }
 
 export type EvaAuthVariables<TExtra extends Record<string, unknown>> = {
@@ -55,8 +69,50 @@ export function evaAuth<TExtra extends Record<string, unknown> = {}>(
     validateErrorMessagesInput(opts.errorMessages)
   }
   const forwardingHeaders = resolveClientIpForwarder(opts.clientIpForwarding)
+  const nativeOrigins = resolveNativeClients(opts.nativeClients)
+
+  const reject = (
+    c: Context,
+    status: 401 | 403,
+    code: 'unauthorized' | 'origin_not_allowed',
+    pick: (messages: EvaErrorMessages) => string,
+  ): Response => {
+    const message = pick(
+      resolveErrorMessages(opts.errorMessages, getErrorMessages()),
+    )
+    if (getErrorWire() === 'api') {
+      return c.json({ error: { code, message } }, status)
+    }
+    return c.json({ error: message }, status)
+  }
+
   return createMiddleware<{ Variables: EvaAuthVariables<TExtra> }>(
     async (c, next) => {
+      const mode = requestMode(nativeOrigins, (name) => c.req.header(name))
+      if (mode === 'forbidden') {
+        c.header('Cache-Control', 'no-store')
+        return reject(c, 403, 'origin_not_allowed', (m) => m.originNotAllowed)
+      }
+      if (mode === 'native') {
+        // `no-store` solo en los rechazos: la respuesta de éxito es del consumidor.
+        const bearer = readBearerToken(c.req.header('authorization'))
+        if (bearer === undefined) {
+          c.header('Cache-Control', 'no-store')
+          return reject(c, 401, 'unauthorized', (m) => m.authRequired)
+        }
+        const result = await verifyAccessToken<TExtra>(bearer, {
+          extraClaimsSchema: opts.extraClaimsSchema,
+        })
+        if (result.ok) {
+          c.set('evaPayload', result.data)
+          await next()
+          return
+        }
+        c.header('Cache-Control', 'no-store')
+        if (isTransientVerifyFailure(result.error)) return unavailable(c)
+        return reject(c, 401, 'unauthorized', (m) => m.authRequired)
+      }
+
       const cookieHeader = c.req.header('cookie') || null
       const { accessToken, refreshToken } = readTokensFromCookies(cookieHeader)
 
@@ -115,18 +171,7 @@ export function evaAuth<TExtra extends Record<string, unknown> = {}>(
         }
       }
 
-      const messages = resolveErrorMessages(
-        opts.errorMessages,
-        getErrorMessages(),
-      )
-      const wire = getErrorWire()
-      if (wire === 'api') {
-        return c.json(
-          { error: { code: 'unauthorized', message: messages.authRequired } },
-          401,
-        )
-      }
-      return c.json({ error: messages.authRequired }, 401)
+      return reject(c, 401, 'unauthorized', (m) => m.authRequired)
     },
   )
 }

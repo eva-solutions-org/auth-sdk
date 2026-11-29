@@ -10,6 +10,11 @@ export {
 } from '../cookies'
 export { HEADERS, getCookieNames, COOKIE_MAX_AGE } from '../constants'
 export {
+  NATIVE_CLIENT_HEADER,
+  NATIVE_CLIENT_VALUE,
+  type NativeClientsOptions,
+} from '../native-client'
+export {
   configureEvaAuth,
   getConfiguredClientIpForwarder,
   readRequestHeader,
