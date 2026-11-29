@@ -159,6 +159,104 @@ const { payload, newCookies } = result.data;
 // newCookies: string[] | undefined — forward to Set-Cookie if present
 ```
 
+### Native apps (Tauri, Capacitor)
+
+A packaged app (`http://tauri.localhost`, `https://tauri.localhost` with `useHttpsScheme`, `tauri://localhost`, `capacitor://localhost`, `https://localhost` / `http://localhost` on Capacitor Android) is another site for the BFF, so its `SameSite=Lax` cookies never travel. Native mode lets such an app use the same BFF with tokens in the body instead of cookies. It is **off by default**: without the option the `X-Eva-Client` header is ignored and everything behaves exactly as before.
+
+```ts
+const nativeClients = { origins: ['tauri://localhost', 'http://tauri.localhost'] };
+
+app.route('/auth', evaAuthRoutes({ nativeClients }));
+app.use('/api/*', evaAuth({ nativeClients }));
+// or, without Hono:
+const result = await verifyRequest(request, { nativeClients });
+// result.data.accessToken, result.data.transport: 'cookie' | 'bearer'
+```
+
+Your BFF's CORS must allow the `x-eva-client` and `authorization` request headers for those origins.
+
+`nativeClients.origins` accepts only packaged-app origins, and throws at construction otherwise: a custom scheme (`tauri://localhost`, `capacitor://localhost`), or http(s) whose host is `localhost` or `tauri.localhost` (any port): `http://tauri.localhost`, `https://tauri.localhost` (`useHttpsScheme`), `https://localhost` / `http://localhost` (Capacitor Android, `androidScheme`). Any other http(s) host (a website), or a special non-app scheme (`ws`, `wss`, `ftp`, `file`), throws, because it would receive the tokens in the response body, within reach of its JavaScript. `allowedOrigins` (cookie CSRF) has no such restriction. Mind that `localhost` can also be a local web server on the same machine; without the token it gets nothing. The option is read once (the result is kept per object): changing `origins` afterwards has no effect.
+
+A request that sends `X-Eva-Client: native` is accepted only with no `Origin` or one listed in `origins` (a web `Origin` gets `403`), and it never reads or writes a cookie:
+
+| Route | Native request | Response |
+|---|---|---|
+| `POST /login` | same body as the cookie mode | `{ data: { user: { id }, accessToken, refreshToken, expiresIn } }` |
+| `POST /refresh` | `{ "refreshToken": "<current>" }` | same shape; the refresh token rotates |
+| `POST /logout` | `{ "refreshToken": "<current>" }` | `{ data: { message } }` |
+| `GET /me` | `Authorization: Bearer <accessToken>` | `{ data: EvaUser }` |
+
+`expiresIn` is the lifetime in seconds left on the access token. Every native response carries `Cache-Control: no-store`. `POST /get-code` is unchanged. The other session routes (`/empresas`, `/sessions`, `PATCH`/`DELETE /me`, `/empresa-activa`) answer `400` in native mode; they never fall back to cookies. This exclusion is deliberate: those routes will be added when a consumer needs them. `evaAuth()` and `verifyRequest()` authenticate a native request by its Bearer token only: no Bearer (or an invalid or expired one) is `401`, an unreachable JWKS is `503`, and there is no implicit refresh. A `Bearer` without the native header is ignored.
+
+**What the native client must do.** Auth accepts the previous refresh token for only 10 s after a rotation; a reused one past that window deletes the session.
+
+- Send one refresh request at a time.
+- Persist the new pair in secure storage **before** using it.
+- Refresh only in the foreground and with network.
+- After an uncertain refresh (see the table), retry once immediately with the **same** token.
+- If the retry also fails, **keep the stored token** and try again later with backoff. Ask for a new OTP only for a dead session (401 from Auth, 403 `Cuenta no activa` / `Producto no habilitado`, or 400 `Formato de refresh token inválido`). Keeping the token never makes things worse: Auth derives the successor deterministically from the presented token, and a token presented after its 10 s grace window gets a 401, which is the dead-session answer you would act on anyway; the `503` of the BFF's time budget and the limiter's never reached the rotation.
+
+**Timeouts.** `POST /refresh` is the only route with a tight budget: set the client HTTP timeout to **4 s per attempt**. The BFF spends at most **3 s in total** on a native refresh (the wait for the IP-forwarding service token, up to 2 s, counts against the 3 s that Auth gets; if too little is left it answers `503` without calling Auth; the native refresh is not deduplicated, so it never waits for another request), so it always answers before the client gives up at 4 s and the immediate retry (4 s more) stays inside the 10 s window, counted from the first send. `POST /login`, `POST /logout` and `GET /me` can wait up to 2 s for the service token plus 10 s for Auth, so their client timeout must be **above 12 s** (for example 15 s); a 4 s timeout there would cut healthy requests.
+
+Every native response, errors included, carries `Cache-Control: no-store`. A 429 carries the `Retry-After` (seconds) that Auth sent, when it sent one.
+
+**What to do with each status, per route.**
+
+`POST /refresh`
+
+| Status | Meaning | Client action |
+|---|---|---|
+| 200 | New pair | Save the pair in secure storage **before** using it. |
+| 503, network error, timeout, 500, 502 | Uncertain: Auth may have rotated before failing, and inside its 10 s grace window it returns the same successor for the same token | One immediate retry with the **same** token, inside 10 s from the first send. If it fails again, **keep the token** and retry later with backoff; do not ask for an OTP (a later 401 will say if the session died). |
+| 429 | Rate limited. Auth answers 429 **before** rotating, so the token is intact | On a **first** attempt, wait `Retry-After` (up to 60 s) and retry with the same token. If the 429 arrives on the **retry** of an uncertain attempt and the wait does not fit in the 10 s, keep the token and retry later with backoff. A 429 from the backend-wide cap hits every user of the BFF at once: back off with some jitter and do not loop. |
+| 401, and 403 `Cuenta no activa` / `Producto no habilitado` | Dead session: Auth already deleted it | Delete the stored tokens and ask for a new OTP. This is what `isDefinitiveRejection` does in cookie mode. |
+| 400 `Formato de refresh token inválido` (from Auth, or from the BFF for a token with characters that cannot go in a header) | The stored token is unusable | Delete the stored tokens and ask for a new OTP. |
+| 403 `origin_not_allowed`, 400 `No se pudo determinar la IP del cliente` (rate limiter), the BFF's own 400 and 401 for an invalid body | **Not** a dead session: Auth deleted nothing. Configuration, a transient limiter problem, or a client bug | Do not delete tokens and do not ask for an OTP because of these. Fix the client or the BFF configuration (`No se pudo determinar la IP del cliente`: retry later). |
+
+`GET /me` and your routes protected by `evaAuth()`
+
+| Status | Meaning | Client action |
+|---|---|---|
+| 200 | OK | Use the response. |
+| 401 | The access token expired (or is invalid) | Do **one** refresh (table above) and retry the request **once**. Ask for a new OTP only if the refresh fails with a dead session. |
+| 429 | Rate limited | Wait `Retry-After`, then retry. |
+| 404 | `Usuario no encontrado` | Do not retry. Do one refresh: if it reports a dead session, ask for a new OTP; otherwise show the error. |
+| 500, 502, 503, network error, timeout | Auth or the JWKS is unreachable; the session is not dead | Retry later; keep the tokens. |
+| 400 `No se pudo determinar la IP del cliente` (rate limiter) | Auth could not tell the caller's IP; transient | Keep the tokens and retry later. |
+| 403 `origin_not_allowed` | BFF misconfiguration | Do not retry (see below). |
+
+`POST /login`
+
+| Status | Meaning | Client action |
+|---|---|---|
+| 200 | Session created | Save the pair in secure storage. |
+| 401 | Wrong code or invalid challenge | Re-enter the code or request another; there are no tokens to delete. |
+| 400, 403 | Product or company rejected (`Producto no disponible`, `No perteneces a esa empresa`) | Show the reason to the person; do not retry. |
+| 429 with `Retry-After` | Rate limited | Wait `Retry-After`. |
+| 429 without `Retry-After` | Too many wrong OTP attempts | Request a new code. |
+| 503, 500, 502, network error | Auth unreachable | Retry later (a login has no rotated token to protect). |
+
+`POST /logout`
+
+| Status | Meaning | Client action |
+|---|---|---|
+| 200, 401 | Logged out (or the session was already dead) | Delete the stored tokens. |
+| 429 | Rate limited | Wait `Retry-After`; delete the tokens locally meanwhile. |
+| 400 | Malformed body or token (client bug) | Delete the tokens locally and fix the client. |
+| 403 `Cuenta no activa` / `Producto no habilitado` | Auth already deleted the session | Delete the stored tokens. |
+| 403 `origin_not_allowed` | BFF misconfiguration: the session was **not** revoked on the server | Fix the configuration; delete the tokens locally if the person asked to log out. |
+| 503, 500, 502, network error | Auth unreachable | Delete the tokens locally and retry the revocation later while you still have the refresh token. |
+
+**The 401 of the BFF.** A `/refresh` or `/logout` body without `refreshToken` gets a 401 from the BFF, not from Auth. It carries the `tokenNotFound` message of `errorMessages` (`Token de acceso no encontrado` by default), while Auth's 401 says `Token inválido`, `Sesión expirada` and similar. A client that always sends the token it stored never sees the BFF one; if it does, it is a client bug, not a dead session.
+
+**The three 400 of `/refresh`.** The BFF's own 400 (invalid body), the limiter's `No se pudo determinar la IP del cliente` and `Formato de refresh token inválido` (from Auth, or from the BFF for a token with invalid characters) all carry `code: bad_request`; only the message tells them apart (compare it by exact equality with the text Auth sends), and only the last one means the stored token is dead.
+
+**403 `origin_not_allowed`.** A 403 whose `error.code` is `origin_not_allowed` comes from the BFF, not from Auth: the app's `Origin` is not in `nativeClients.origins` (or a web page used the native header). It is a configuration error, not a session state: never retry it and never delete tokens because of it. A 403 from Auth carries another code. The code exists only with `errorWire: 'api'` (the default); with `errorWire: 'string'` the body is `{ error: message }` and carries no code, so tell it apart by its message or by testing it in development.
+
+**Your handlers behind `evaAuth({ nativeClients })`.** In native mode the middleware verifies the Bearer token but does not expose it, and the cookies are not the session: a handler must never read the token from the cookies. If it needs the access token, read `Authorization: Bearer` (or use `verifyRequest`, whose `data.accessToken` and `data.transport` give it).
+
+**Security notes.** A Tauri origin does not authenticate the app: it is a public client and any process can send that header. Native mode adds no authority a stolen token would not already give; the protection is the token itself. Keep the refresh token in the native layer (OS keychain or keystore), not in the WebView's JavaScript. Tokens are never logged by the SDK.
+
 ### Service-to-Service (service tokens)
 
 ```ts
