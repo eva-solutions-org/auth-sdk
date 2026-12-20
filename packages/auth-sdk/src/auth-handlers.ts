@@ -14,6 +14,14 @@ import {
   clearTokenCookies,
 } from './cookies'
 import { deduplicateRefresh } from './refresh-dedup'
+import { normalizeOrigins, originInList } from './origin-allowlist'
+import {
+  readBearerToken,
+  requestMode,
+  resolveNativeClients,
+  secondsUntilExpiry,
+  type NativeClientsOptions,
+} from './native-client'
 import { parseDeviceInfo } from './hono/device-info'
 import { resolveErrorMessages, type EvaErrorMessages } from './error-messages'
 import {
@@ -27,7 +35,7 @@ import {
   LoginSchema,
   UpdateUserSchema,
 } from './schemas'
-import type { EvaError, EvaSdkError } from './types'
+import type { EvaError, EvaSdkError, TokenPair } from './types'
 import type { SdkErrorReason } from './error-codes'
 
 export interface AuthHandlerOptions {
@@ -40,6 +48,16 @@ export interface AuthHandlerOptions {
    * (p. ej. `'*'` o `null`).
    */
   allowedOrigins?: readonly string[]
+  /**
+   * Modo nativo para apps empaquetadas (Tauri, Capacitor), APAGADO por defecto: sin esta opción el
+   * header `X-Eva-Client` se ignora y todo funciona con cookies como siempre. Con ella, una
+   * petición con `X-Eva-Client: native` se acepta solo sin `Origin` o con uno de `origins` (otro
+   * `Origin` responde 403) y se atiende en 4 rutas: `POST /login`, `POST /refresh`, `POST /logout`
+   * y `GET /me`. Los tokens viajan en el cuerpo y en `Authorization: Bearer`, nunca en cookies,
+   * y las respuestas llevan `Cache-Control: no-store`. Las demás rutas de sesión responden 400
+   * en modo nativo. Lanza al construir si un origen no es serializado.
+   */
+  nativeClients?: NativeClientsOptions
   /**
    * Solo backends. Reenvía la IP real del usuario a Auth en TODAS las llamadas que estas rutas
    * hacen en nombre de un usuario (get-code, login, refresh, logout, me, empresas, sesiones), para
@@ -66,7 +84,16 @@ export interface OpenAPIBodyGuard {
 export interface AuthHandlers {
   /** Middleware CSRF: rechaza con 403 las mutaciones cuyo `Origin` no está permitido. */
   originGuard: MiddlewareHandler
-  openApiGuards: { getCode: OpenAPIBodyGuard; login: OpenAPIBodyGuard }
+  openApiGuards: {
+    getCode: OpenAPIBodyGuard
+    login: OpenAPIBodyGuard
+    /**
+     * Rechazo nativo de las rutas solo-cookies con cuerpo (`PATCH /me`, `POST /empresa-activa`):
+     * en la variante OpenAPI debe correr ANTES del validador, o un cuerpo inválido sale como
+     * ZodError en vez del 400 «No soportado en modo nativo». Sin modo nativo, pasa de largo.
+     */
+    cookieOnly: MiddlewareHandler
+  }
   getCode: (c: Context) => Promise<Response>
   login: (c: Context) => Promise<Response>
   refresh: (c: Context) => Promise<Response>
@@ -119,47 +146,21 @@ function errorResponse(
   return c.json({ error: evaError.message }, safeStatus)
 }
 
+/**
+ * Presupuesto TOTAL del refresh nativo en el BFF: lo que tarda el token de servicio del reenvío de
+ * IP (hasta 2 s) más la espera a Auth. Auth acepta el token anterior solo 10 s tras rotar y el
+ * cliente reintenta con el mismo token: con 3 s aquí y 4 s de timeout HTTP por intento en el
+ * cliente, el BFF siempre contesta antes de que el cliente corte y el reintento cabe en la
+ * ventana contada desde el primer envío.
+ */
+const NATIVE_REFRESH_BUDGET_MS = 3_000
+/** Si tras el reenvío de IP queda menos que esto, no vale la pena llamar a Auth: 503. */
+const NATIVE_REFRESH_MIN_MS = 500
+
+/** ASCII imprimible visible, sin espacios ni controles: lo único que cabe en un header. */
+const REFRESH_TOKEN_FORMAT = /^[!-~]+$/
+
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
-
-/**
- * Origen serializado de un esquema que no es http(s) (`tauri://localhost`, `capacitor://localhost`):
- * `esquema://host[:puerto]` sin userinfo, path, query ni fragmento (una `/` final se tolera).
- */
-const CUSTOM_SCHEME_ORIGIN = /^([a-z][a-z0-9+.-]*):\/\/([^\s/?#@\\]+)\/?$/i
-
-/**
- * `new URL(...).origin` de un esquema no especial es `"null"`, así que http(s) se normaliza con el
- * parser y el resto se compara por su forma serializada en minúsculas (la que manda el navegador).
- */
-function normalizeAllowedOrigins(origins: readonly string[]): Set<string> {
-  const normalized = new Set<string>()
-  for (const entry of origins) {
-    let url: URL | undefined
-    try {
-      url = new URL(entry)
-    } catch {
-      // cae al throw de abajo
-    }
-    const custom =
-      url !== undefined && !/^https?:$/.test(url.protocol)
-        ? CUSTOM_SCHEME_ORIGIN.exec(entry)
-        : null
-    if (
-      url === undefined ||
-      (custom === null && !/^https?:$/.test(url.protocol))
-    ) {
-      throw new Error(
-        `[eva-auth-sdk] allowedOrigins inválido: ${JSON.stringify(entry)} (se espera un origen serializado esquema://host[:puerto], p. ej. https://app.example.com o tauri://localhost)`,
-      )
-    }
-    normalized.add(
-      custom === null
-        ? url.origin
-        : `${(custom[1] as string).toLowerCase()}://${(custom[2] as string).toLowerCase()}`,
-    )
-  }
-  return normalized
-}
 
 /**
  * Mismo origen = mismo host:puerto que la request; el esquema no cuenta porque tras un proxy que
@@ -170,17 +171,12 @@ function isOriginAllowed(
   requestUrl: string,
   allowed: ReadonlySet<string>,
 ): boolean {
-  let parsed: URL
+  if (originInList(origin, allowed)) return true
   try {
-    parsed = new URL(origin)
+    return new URL(origin).host === new URL(requestUrl).host
   } catch {
     return false // `Origin: null` (iframes sandbox, redirects entre orígenes) y basura
   }
-  return (
-    allowed.has(parsed.origin) ||
-    allowed.has(origin.toLowerCase()) ||
-    parsed.host === new URL(requestUrl).host
-  )
 }
 
 function sdkError(
@@ -204,7 +200,11 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
     validateErrorMessagesInput(opts.errorMessages)
   }
 
-  const allowedOrigins = normalizeAllowedOrigins(opts.allowedOrigins ?? [])
+  const allowedOrigins = normalizeOrigins(
+    opts.allowedOrigins ?? [],
+    'allowedOrigins',
+  )
+  const nativeOrigins = resolveNativeClients(opts.nativeClients)
 
   const client = createHttpClient()
 
@@ -236,8 +236,34 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
     },
   })
 
+  const modeOf = (c: Context) =>
+    requestMode(nativeOrigins, (name) => c.req.header(name))
+
+  // `native`: el 403 viene de una petición con el header nativo: nunca cacheable y con su propio
+  // código (`origin_not_allowed`: error de configuración, distinguible de un 403 de Auth). El 403
+  // de cookies queda como siempre.
+  const originForbidden = (c: Context, native: boolean): Response => {
+    if (native) c.header('Cache-Control', 'no-store')
+    return errorResponse(
+      c,
+      {
+        kind: 'api',
+        code: native ? 'origin_not_allowed' : 'forbidden',
+        message: messages().originNotAllowed,
+        status: 403,
+      },
+      403,
+    )
+  }
+
   // Sin `Origin` (curl, servidores) se deja pasar: todo navegador lo manda en las mutaciones.
+  // Una petición nativa ya pasó su propia comprobación de origen (`nativeClients.origins`) y no
+  // usa cookies, así que no hay nada que proteger de CSRF; con un Origin no listado es 403 aunque
+  // el método sea seguro.
   const originGuard: MiddlewareHandler = async (c, next) => {
+    const mode = modeOf(c)
+    if (mode === 'forbidden') return originForbidden(c, true)
+    if (mode === 'native') return next()
     const origin = c.req.header('origin')
     if (
       SAFE_METHODS.has(c.req.method) ||
@@ -246,23 +272,131 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
     ) {
       return next()
     }
-    return errorResponse(
-      c,
-      {
-        kind: 'api',
-        code: 'forbidden',
-        message: messages().originNotAllowed,
-        status: 403,
-      },
-      403,
-    )
+    return originForbidden(c, false)
   }
 
-  return {
+  /** Las rutas que el modo nativo no atiende: 400 explícito, nunca el flujo de cookies. */
+  const nativeUnsupported = (c: Context): Response | undefined => {
+    const mode = modeOf(c)
+    if (mode === 'forbidden') return originForbidden(c, true)
+    if (mode === 'native') {
+      c.header('Cache-Control', 'no-store')
+      return errorResponse(
+        c,
+        sdkError('malformed', 'No soportado en modo nativo', 400),
+        400,
+      )
+    }
+    return undefined
+  }
+
+  const cookieOnly =
+    (handler: (c: Context) => Promise<Response>) =>
+    async (c: Context): Promise<Response> =>
+      nativeUnsupported(c) ?? handler(c)
+
+  /** Handler de una ruta con modo nativo: recibe si la petición es nativa. */
+  const withMode =
+    (handler: (c: Context, native: boolean) => Promise<Response>) =>
+    async (c: Context): Promise<Response> => {
+      const mode = modeOf(c)
+      if (mode === 'forbidden') return originForbidden(c, true)
+      return handler(c, mode === 'native')
+    }
+
+  /** `refreshToken` del cuerpo JSON de una petición nativa; sin cuerpo o sin token es 401. */
+  const readBodyRefreshToken = async (
+    c: Context,
+  ): Promise<{ token: string } | { response: Response }> => {
+    const text = await c.req.text()
+    let raw: unknown
+    if (text.trim() !== '') {
+      try {
+        raw = JSON.parse(text)
+      } catch {
+        return {
+          response: errorResponse(
+            c,
+            sdkError('malformed', messages().invalidJsonBody, 400),
+            400,
+          ),
+        }
+      }
+    }
+    const token = (raw as { refreshToken?: unknown } | null | undefined)
+      ?.refreshToken
+    if (typeof token !== 'string' || token === '') {
+      return {
+        response: errorResponse(
+          c,
+          sdkError('auth_required', messages().tokenNotFound, 401),
+          401,
+        ),
+      }
+    }
+    // Un token con CR/LF o fuera de Latin-1 hace que `fetch` lance al ponerlo en un header (sería
+    // un 503 «reintenta»): no es un token que Auth haya emitido, se rechaza aquí sin llamarlo. Mismo
+    // texto que el 400 de Auth para un token mal formado: el cliente lo trata igual (sesión muerta).
+    if (!REFRESH_TOKEN_FORMAT.test(token)) {
+      return {
+        response: errorResponse(
+          c,
+          sdkError('malformed', 'Formato de refresh token inválido', 400),
+          400,
+        ),
+      }
+    }
+    return { token }
+  }
+
+  /**
+   * Error de Auth en una respuesta nativa. Un fallo de red o un timeout es 503 con un mensaje fijo
+   * (nunca el texto crudo del abort): el cliente lo lee como «reintenta con el mismo token».
+   */
+  const nativeFailure = (c: Context, error: EvaError): Response => {
+    if (error.kind === 'sdk' && error.reason === 'network') {
+      return errorResponse(
+        c,
+        sdkError('network', 'Servicio de autenticación no disponible', 503),
+        503,
+      )
+    }
+    // El cliente nativo no puede esperar lo que Auth pidió si el BFF se lo calla.
+    if (error.retryAfterSeconds !== undefined) {
+      c.header('Retry-After', String(error.retryAfterSeconds))
+    }
+    return errorResponse(c, error, error.status)
+  }
+
+  /** Respuesta de login/refresh nativos: los tokens en el cuerpo y `expiresIn` del access token. */
+  const nativeSession = (
+    c: Context,
+    data: { user: { id: string }; tokens?: TokenPair },
+  ): Response => {
+    const expiresIn = data.tokens && secondsUntilExpiry(data.tokens.accessToken)
+    if (!data.tokens || expiresIn === undefined) {
+      return errorResponse(
+        c,
+        sdkError('malformed', 'Respuesta de Auth sin tokens válidos', 502),
+        502,
+      )
+    }
+    return c.json({
+      data: {
+        user: { id: data.user.id },
+        accessToken: data.tokens.accessToken,
+        refreshToken: data.tokens.refreshToken,
+        expiresIn,
+      },
+    })
+  }
+
+  const handlers: AuthHandlers = {
     originGuard,
     openApiGuards: {
       getCode: bodyGuard(() => messages().invalidPhone),
       login: bodyGuard(() => messages().loginFailed),
+      cookieOnly: async (c, next) => nativeUnsupported(c) ?? next(),
     },
     // POST /get-code
     getCode: async (c: Context): Promise<Response> => {
@@ -295,7 +429,7 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
     },
 
     // POST /login
-    login: async (c: Context): Promise<Response> => {
+    login: withMode(async (c, native) => {
       // Respuestas con challengeId/cookies: nunca cacheables (paridad con el API).
       c.header('Cache-Control', 'no-store')
       let raw: unknown
@@ -321,7 +455,12 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
         { ...parsed.data, ...deviceInfo },
         await forwardingHeaders(c),
       )
-      if (!result.ok) return errorResponse(c, result.error, result.error.status)
+      if (!result.ok) {
+        return native
+          ? nativeFailure(c, result.error)
+          : errorResponse(c, result.error, result.error.status)
+      }
+      if (native) return nativeSession(c, result.data)
       if (result.data.tokens) {
         const cookieHeaders = setTokenCookies(result.data.tokens)
         for (const cookie of cookieHeaders) {
@@ -329,10 +468,31 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
         }
       }
       return c.json({ data: { user: { id: result.data.user.id } } })
-    },
+    }),
 
     // POST /refresh
-    refresh: async (c: Context): Promise<Response> => {
+    refresh: withMode(async (c, native) => {
+      if (native) {
+        c.header('Cache-Control', 'no-store')
+        const body = await readBodyRefreshToken(c)
+        if ('response' in body) return body.response
+        const refreshToken = body.token
+        const startedAt = Date.now()
+        const headers = await forwardingHeaders(c)
+        const timeoutMs = NATIVE_REFRESH_BUDGET_MS - (Date.now() - startedAt)
+        if (timeoutMs < NATIVE_REFRESH_MIN_MS) {
+          return nativeFailure(c, sdkError('network', '', 503))
+        }
+        // Sin deduplicación: unirse a un refresh en curso (o colgado, si el runtime canceló la
+        // petición que lo creó) rompería el tope de 3 s. No hace falta: Auth devuelve el MISMO
+        // sucesor al mismo token durante su ventana de gracia de 10 s, así que dos refresh
+        // simultáneos con el mismo token obtienen el mismo par, cada uno acotado por su timeout.
+        const result = await client.refresh({ refreshToken }, headers, {
+          timeoutMs,
+        })
+        if (!result.ok) return nativeFailure(c, result.error)
+        return nativeSession(c, result.data)
+      }
       const cookieHeader = c.req.header('cookie') || null
       const { refreshToken } = readTokensFromCookies(cookieHeader)
       if (!refreshToken)
@@ -353,10 +513,21 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
         }
       }
       return c.json({ data: { user: { id: result.data.user.id } } })
-    },
+    }),
 
     // POST /logout
-    logout: async (c: Context): Promise<Response> => {
+    logout: withMode(async (c, native) => {
+      if (native) {
+        c.header('Cache-Control', 'no-store')
+        const body = await readBodyRefreshToken(c)
+        if ('response' in body) return body.response
+        const result = await client.logout(
+          { refreshToken: body.token },
+          await forwardingHeaders(c),
+        )
+        if (!result.ok) return nativeFailure(c, result.error)
+        return c.json({ data: result.data })
+      }
       const cookieHeader = c.req.header('cookie') || null
       const { refreshToken } = readTokensFromCookies(cookieHeader)
       if (!refreshToken)
@@ -375,12 +546,14 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
         c.header('Set-Cookie', cookie, { append: true })
       }
       return c.json({ data: result.data })
-    },
+    }),
 
     // GET /me
-    getMe: async (c: Context): Promise<Response> => {
-      const cookieHeader = c.req.header('cookie') || null
-      const { accessToken } = readTokensFromCookies(cookieHeader)
+    getMe: withMode(async (c, native) => {
+      if (native) c.header('Cache-Control', 'no-store')
+      const accessToken = native
+        ? readBearerToken(c.req.header('authorization'))
+        : readTokensFromCookies(c.req.header('cookie') || null).accessToken
       if (!accessToken)
         return errorResponse(
           c,
@@ -391,9 +564,13 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
         { accessToken },
         await forwardingHeaders(c),
       )
-      if (!result.ok) return errorResponse(c, result.error, result.error.status)
+      if (!result.ok) {
+        return native
+          ? nativeFailure(c, result.error)
+          : errorResponse(c, result.error, result.error.status)
+      }
       return c.json({ data: result.data })
-    },
+    }),
 
     // PATCH /me
     updateMe: async (c: Context): Promise<Response> => {
@@ -594,5 +771,16 @@ export function buildAuthHandlers(opts: AuthHandlerOptions = {}): AuthHandlers {
       }
       return c.json({ data: result.data })
     },
+  }
+
+  return {
+    ...handlers,
+    updateMe: cookieOnly(handlers.updateMe),
+    deleteMe: cookieOnly(handlers.deleteMe),
+    getEmpresas: cookieOnly(handlers.getEmpresas),
+    setActiveEmpresa: cookieOnly(handlers.setActiveEmpresa),
+    getSessions: cookieOnly(handlers.getSessions),
+    deleteSession: cookieOnly(handlers.deleteSession),
+    deleteAllSessions: cookieOnly(handlers.deleteAllSessions),
   }
 }

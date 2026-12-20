@@ -191,6 +191,7 @@ Retorna `MiddlewareHandler<{ Variables: { evaPayload: EvaTokenPayload<TExtra> & 
 |--------|------|-------------|
 | `extraClaimsSchema` | `ZodType<TExtra>` | Schema para validar claims extra del JWT |
 | `errorMessages` | `Partial<EvaErrorMessages>` | Override local de mensajes de error |
+| `nativeClients` | `{ origins: readonly string[] }` | Activa el [modo nativo](#modo-nativo-nativeclients) (apagado por defecto) |
 
 ---
 
@@ -220,6 +221,7 @@ Retorna `Hono`.
 |--------|------|-------------|
 | `errorMessages` | `Partial<EvaErrorMessages>` | Override local de mensajes de error |
 | `allowedOrigins` | `readonly string[]` | Orígenes extra (`https://app.example.com`, `tauri://localhost`; sin path) desde los que se aceptan las mutaciones con cookies. Ver [CSRF por Origin](#csrf-por-origin) |
+| `nativeClients` | `{ origins: readonly string[] }` | Activa el [modo nativo](#modo-nativo-nativeclients) para `/login`, `/refresh`, `/logout` y `/me` (apagado por defecto) |
 | `clientIpForwarding` | `{ getClientIp(c): string \| null \| undefined; getServiceToken(): Promise<string>; onError?(info): void }` | Solo backends. Reenvía la IP real del usuario a Auth en todas las llamadas que las rutas hacen en nombre de un usuario. Ver [Reenvío de la IP del cliente](#reenvío-de-la-ip-del-cliente) |
 
 #### Reenvío de la IP del cliente
@@ -263,6 +265,83 @@ Las cookies son `SameSite=Lax`, que no cubre a un sitio del mismo *site* pero de
 - **`allowedOrigins`**: orígenes adicionales aceptados (el front en otro subdominio o puerto). Coincidencia exacta de origen (esquema, host y puerto; sin comodines ni subdominios). Acepta cualquier origen serializado `esquema://host[:puerto]`, no solo `http(s)`: un front de escritorio o móvil manda `tauri://localhost` o `capacitor://localhost` y debe listarse así. Una entrada que no sea un origen serializado (por ejemplo `'*'`, `null`, o con path, userinfo o puerto inválido) lanza al construir las rutas. Si tu front vive en otro origen (por ejemplo `http://localhost:5173` contra un API en `:3000`), debes listarlo.
 - **Sin `Origin`** (curl, servidores): pasa; todo navegador lo manda en las mutaciones, así que la ausencia indica un cliente que no es navegador.
 - **Rechazo**: HTTP 403 con el wire de error configurado y `code: 'forbidden'`, sin llegar al handler. El mensaje es la key `originNotAllowed` de `errorMessages`. `Origin: null` también se rechaza.
+
+#### Modo nativo (`nativeClients`)
+
+Para apps empaquetadas (Tauri, Capacitor), cuyas cookies `SameSite=Lax` no viajan al BFF. **Apagado por defecto**: sin `nativeClients` el header `X-Eva-Client` se ignora y el comportamiento es el de siempre. La misma opción existe en `evaAuthRoutes`, `evaAuthOpenAPIRoutes`, `evaAuth` y `verifyRequest`: `nativeClients: { origins: readonly string[] }` (orígenes serializados; lanza si uno no lo es). A diferencia de `allowedOrigins`, solo admite orígenes de apps empaquetadas: esquemas propios (`tauri://localhost`, `capacitor://localhost`) o http(s) con host `localhost` o `tauri.localhost` (cualquier puerto): `http://tauri.localhost`, `https://tauri.localhost` (`useHttpsScheme`), y `https://localhost` / `http://localhost` (Capacitor Android, `androidScheme`). Cualquier otro host http(s) (una web) o un esquema especial que no es de app (`ws`, `wss`, `ftp`, `file`) lanza al construir. Ojo: `localhost` también puede tenerlo un servidor web local; sin el token no obtiene nada. La opción se lee una vez (el resultado se guarda por objeto): cambiar `origins` después no tiene efecto.
+
+Una petición con `X-Eva-Client: native` (sin distinguir mayúsculas) se acepta solo **sin `Origin` o con uno de `origins`**; con otro `Origin` (una web, `null`, el propio host) responde 403 `origin_not_allowed`, también en métodos seguros. Una vez aceptada, el SDK nunca lee ni escribe cookies en esa petición:
+
+| Método | Ruta | Entrada nativa | Respuesta |
+|--------|------|----------------|-----------|
+| `POST` | `/login` | igual que en cookies | `{ data: { user: { id }, accessToken, refreshToken, expiresIn } }` |
+| `POST` | `/refresh` | `{ refreshToken }` | igual forma; el refresh rota |
+| `POST` | `/logout` | `{ refreshToken }` | `{ data: { message } }` |
+| `GET` | `/me` | `Authorization: Bearer <access>` | `{ data: EvaUser }` |
+
+- `expiresIn` = segundos que le quedan al access token (`exp − ahora`, leído del JWT recién emitido). Si Auth no devuelve tokens, o el access token no trae `exp`, la respuesta es 502.
+- Todas las respuestas nativas llevan `Cache-Control: no-store`. Sin cuerpo o sin `refreshToken` en `/refresh` y `/logout`: 401 (aunque haya cookies); JSON malformado: 400. Un `refreshToken` que no es ASCII imprimible visible (CR/LF, espacios, controles, fuera de Latin-1; no cabría en un header) es 400 «Formato de refresh token inválido», sin llamar a Auth. Sin Bearer en `/me`: 401.
+- `POST /get-code` no cambia. El resto de rutas de sesión (`PATCH`/`DELETE /me`, `/empresas`, `/empresa-activa`, `/sessions`) responden **400** `No soportado en modo nativo`; nunca caen al flujo de cookies. La exclusión es deliberada: esas rutas se agregarán cuando algún consumidor las necesite.
+- El refresh nativo gasta como máximo **3 s en total** en el BFF (el de cookies espera a Auth 10 s) y no se deduplica (nunca espera a otra petición, ni a una colgada: la deduplicación de cookies puede esperar hasta 8 s). Dos refresh nativos simultáneos con el mismo token llaman los dos a Auth, que dentro de su ventana de gracia de 10 s devuelve el mismo sucesor. Auth acepta el refresh anterior solo 10 s tras rotar: con un timeout HTTP del cliente de **4 s por intento**, el BFF contesta antes de que el cliente corte y el reintento inmediato con el mismo token cabe en la ventana, contada desde el primer envío.
+- Un fallo de red o un timeout hacia Auth en una ruta nativa responde **503** con `no-store` y un mensaje fijo (`Servicio de autenticación no disponible`), nunca el texto crudo del error. Los demás errores de Auth conservan su status.
+- **Presupuesto de tiempo y timeouts del cliente.** `POST /refresh` es la única ruta con presupuesto ajustado: **4 s por intento** en el cliente. El BFF gasta como máximo **3 s en total** en un refresh nativo: la espera del token de servicio del reenvío de IP (hasta 2 s) descuenta de los 3 s de Auth, y si queda menos de 0,5 s responde 503 sin llamar a Auth. Así siempre contesta antes de que el cliente corte y el reintento inmediato cabe en los 10 s de la ventana, contados desde el primer envío. `POST /login`, `POST /logout` y `GET /me` pueden esperar 2 s del token de servicio más 10 s de Auth: su timeout debe ser **mayor de 12 s** (p. ej. 15 s).
+- Qué hace el cliente nativo con cada status, por ruta (los status son los reales que reenvía Auth: `auth-facade.ts`, `login-service.ts`, `token-service.ts`, `auth-protected-router.ts`):
+
+`POST /refresh`
+
+| Status | Significado | Acción |
+|--------|-------------|--------|
+| 200 | Par nuevo | Guardarlo en almacenamiento seguro **antes** de usarlo |
+| 503, red, timeout, 500, 502 | Incierto: Auth pudo rotar antes de fallar y, dentro de su ventana de gracia de 10 s, devuelve el mismo sucesor para el mismo token | Un solo reintento inmediato con el **mismo** token, dentro de los 10 s desde el primer envío; si falla otra vez, **conservar el token** y reintentar más tarde con backoff, sin pedir OTP (un 401 posterior dirá si la sesión murió) |
+| 429 | Límite. Auth lo emite **antes** de rotar: el token sigue intacto | En el **primer** intento, esperar `Retry-After` (hasta 60 s) y reintentar con el mismo token. Si el 429 llega en el **reintento** de un intento incierto y la espera no cabe en los 10 s, conservar el token y reintentar más tarde con backoff. Un 429 por el tope del backend afecta a todos los usuarios del BFF a la vez: esperar con algo de jitter y no hacer bucle |
+| 401, y 403 «Cuenta no activa» / «Producto no habilitado» | Sesión muerta: Auth ya la borró | Borrar los tokens y pedir OTP (igual que `isDefinitiveRejection` en modo cookie) |
+| 400 «Formato de refresh token inválido» (de Auth o del BFF, que lo emite sin llamar a Auth si el token tiene caracteres que no caben en un header) | El token guardado ya no sirve | Borrar los tokens y pedir OTP |
+| 403 `origin_not_allowed`, 400 «No se pudo determinar la IP del cliente» (limitador), 400 y 401 propios del BFF por cuerpo inválido | **No** es sesión muerta: Auth no borró nada. Configuración, problema transitorio del limitador o bug del cliente | No borrar tokens ni pedir OTP por esto; corregir el cliente o el BFF («No se pudo determinar la IP del cliente»: reintentar luego) |
+
+`GET /me` y rutas protegidas con `evaAuth`
+
+| Status | Significado | Acción |
+|--------|-------------|--------|
+| 401 | El access token venció (o es inválido) | UN refresh y reintentar la petición una vez; pedir OTP solo si el refresh falla con sesión muerta |
+| 429 | Límite | Esperar `Retry-After` y reintentar |
+| 404 | «Usuario no encontrado» | No reintentar; hacer un refresh: si dice sesión muerta, pedir OTP; si no, mostrar el error |
+| 500, 502, 503, red, timeout | Auth o el JWKS inaccesible; la sesión no está muerta | Reintentar más tarde; conservar los tokens |
+| 400 «No se pudo determinar la IP del cliente» (limitador) | Auth no pudo determinar la IP; transitorio | Conservar los tokens y reintentar más tarde |
+| 403 `origin_not_allowed` | Configuración del BFF | No reintentar |
+
+`POST /login`
+
+| Status | Significado | Acción |
+|--------|-------------|--------|
+| 401 | Código incorrecto o challenge inválido | Reingresar el código o pedir otro; no hay tokens que borrar |
+| 400, 403 | Producto o empresa rechazados | Mostrar el motivo; no reintentar |
+| 429 con `Retry-After` | Límite | Esperar `Retry-After` |
+| 429 sin `Retry-After` | Demasiados intentos de OTP | Pedir un código nuevo |
+| 503, 500, 502, red | Auth inaccesible | Reintentar más tarde |
+
+`POST /logout`
+
+| Status | Significado | Acción |
+|--------|-------------|--------|
+| 200, 401 | Sesión cerrada (o ya muerta) | Borrar los tokens |
+| 429 | Límite | Esperar `Retry-After`; mientras, borrar los tokens en local |
+| 400 | Cuerpo o token mal formado (bug del cliente) | Borrar los tokens en local y corregir el cliente |
+| 403 «Cuenta no activa» / «Producto no habilitado» | Auth ya borró la sesión | Borrar los tokens |
+| 403 `origin_not_allowed` | Configuración del BFF: la sesión **no** se revocó en el servidor | Corregir la configuración; borrar los tokens en local si la persona pidió salir |
+| 503, 500, 502, red | Auth inaccesible | Borrar los tokens en local y reintentar la revocación luego mientras conserves el refresh |
+
+- **Fallos transitorios: conservar el token.** Pedir OTP solo ante sesión muerta: 401 de Auth, 403 «Cuenta no activa» / «Producto no habilitado» o 400 «Formato de refresh token inválido» (alineado con `isDefinitiveRejection` del modo cookie). Conservar el token tras dos fallos inciertos nunca empeora la situación: el sucesor lo deriva Auth de forma determinista del token presentado (`token-service.ts:89`), un token presentado fuera de su ventana de gracia da 401 (`auth-facade.ts:177-185`, la respuesta de sesión muerta que ya se atiende), y el 503 por presupuesto del BFF y el del limitador ocurren antes de rotar.
+- **El 401 del BFF.** Un `/refresh` o `/logout` con cuerpo sin `refreshToken` recibe un 401 del BFF, no de Auth: lleva el mensaje `tokenNotFound` de `errorMessages` («Token de acceso no encontrado» por defecto), mientras que el 401 de Auth dice «Token inválido», «Sesión expirada», etc. Un cliente que siempre envía el token guardado nunca lo ve; si aparece, es un bug del cliente, no una sesión muerta.
+- **`evaAuth` y el token en modo nativo.** El middleware verifica el Bearer pero no lo expone; las cookies no son la sesión, así que un handler nunca debe leer el token de las cookies. Si necesita el access token, que lea `Authorization: Bearer` o use `verifyRequest` (`data.accessToken`, `data.transport`).
+- **La spec OpenAPI solo describe el modo cookie.** `evaAuthOpenAPIRoutes` declara las rutas con cookies (sin cuerpo en `/refresh` y `/logout`, respuestas sin tokens); el cuerpo nativo de `/refresh` y `/logout` y la respuesta con tokens de `/login` y `/refresh` se documentan solo aquí.
+- **Los tres 400 de `/refresh`.** El 400 propio del BFF (cuerpo inválido), «No se pudo determinar la IP del cliente» del limitador y «Formato de refresh token inválido» (de Auth, o del BFF para un token con caracteres inválidos) comparten `code: bad_request`; solo el mensaje los distingue (compáralo por igualdad exacta con el texto de Auth), y solo el último significa que el token guardado está muerto.
+- **403 `origin_not_allowed`.** El 403 por Origin de una petición nativa (en las rutas y en `evaAuth`) lleva `error.code: 'origin_not_allowed'`, distinto del `forbidden` de un 403 de Auth: es un error de **configuración** (el Origin de la app no está en `nativeClients.origins`, o una web usó el header nativo), no un estado de sesión. Nunca se reintenta ni se borran tokens por él. El code existe solo con `errorWire: 'api'` (el valor por defecto); con `'string'` el cuerpo es `{ error: message }` y no trae code. El 403 por Origin del modo cookie conserva `forbidden`.
+- Un 429 de Auth en una ruta nativa conserva su `Retry-After` (en segundos) si Auth lo envió; en modo cookie el SDK no lo reenvía, como siempre.
+- Toda respuesta nativa, incluidos los rechazos de `evaAuth` (401, 403, 503) y el 403 por Origin, lleva `Cache-Control: no-store` (la respuesta de éxito de `evaAuth` es del consumidor y no se toca).
+- `evaAuth({ nativeClients })`: con el header nativo autentica SOLO con `Authorization: Bearer` (mismas validaciones JWT/JWKS). Sin Bearer o inválido o vencido: 401; JWKS inaccesible: 503; sin refresh implícito ni cookies. Sin el header, el flujo de cookies queda intacto (un `Bearer` suelto se ignora).
+- `verifyRequest(request, { nativeClients })` hace lo mismo y devuelve 403 para un Origin no listado con `kind: 'sdk'`, `reason: 'token_invalid'` (el catálogo de reasons es cerrado) y el mensaje `originNotAllowed`: lo genera el SDK, no Auth, así que no es `kind: 'api'` y un consumidor que limpia cookies ante un rechazo de Auth no las limpia por esto. **El consumidor debe propagar `error.status` (403) y no convertirlo en 401**: es configuración, no sesión. Ojo: hoy `isTokenInvalid(error)` da `true` para este error (el reason es `token_invalid`; hay un test que lo fija), así que distínguelo por `error.status === 403`. Un reason propio (`origin_not_allowed`) exigiría ampliar el catálogo cerrado `SdkErrorReason` (de 6 a 7), sus predicados y el mapeo reason → code, y mover a todos los consumidores que ya lo tratan; se deja como deuda conocida. Si lo serializas con el mapeo del SDK (reason → code), `token_invalid` sale como `unauthorized` aunque el status sea 403: emite tú `origin_not_allowed` (o distingue por status) para que el cliente nativo lo reconozca como configuración. Su `data` añade `accessToken` (el token verificado: cookie, renovado o Bearer) y `transport: 'cookie' | 'bearer'` también en modo cookie.
+- El BFF debe permitir en su CORS los headers `x-eva-client` y `authorization` para esos orígenes.
+- Contrato del cliente nativo y notas de seguridad: [README del paquete](../packages/auth-sdk/README.md#native-apps-tauri-capacitor) y [security.md](security.md#modo-nativo-clientes-sin-cookies).
 
 #### Endpoints
 
@@ -413,6 +492,8 @@ if (result.ok) {
   const { payload, newCookies } = result.data
   // payload: EvaTokenPayload<{}>
   // newCookies: string[] | undefined (headers Set-Cookie si hubo refresh)
+  // accessToken: el token verificado (cookie, renovado o Bearer)
+  // transport: 'cookie' | 'bearer'
 }
 
 // Con claims extra validados
@@ -436,6 +517,7 @@ Lanza un error de configuración (`name === 'EvaAuthConfigError'`) si la request
 |--------|------|-------------|
 | `extraClaimsSchema` | `ZodType<TExtra>` | Schema para validar claims extra del JWT |
 | `errorMessages` | `Partial<EvaErrorMessages>` | Override local de mensajes de error |
+| `nativeClients` | `{ origins: readonly string[] }` | Activa el [modo nativo](#modo-nativo-nativeclients) (apagado por defecto) |
 
 ---
 

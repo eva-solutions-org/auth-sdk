@@ -633,6 +633,8 @@ describe('package manifest (workspace S0: REQ-WS-09, REQ-SDK-11)', () => {
 
 const PUBLIC_EXPORT_NAMES: Record<string, string[]> = {
   root: [
+    'NATIVE_CLIENT_HEADER',
+    'NATIVE_CLIENT_VALUE',
     'getConfiguredClientIpForwarder',
     'readRequestHeader',
     'ACCOUNT_STATES',
@@ -724,6 +726,8 @@ const PUBLIC_EXPORT_NAMES: Record<string, string[]> = {
     'setTokenCookies',
   ],
   generic: [
+    'NATIVE_CLIENT_HEADER',
+    'NATIVE_CLIENT_VALUE',
     'getConfiguredClientIpForwarder',
     'readRequestHeader',
     'getCookieNames',

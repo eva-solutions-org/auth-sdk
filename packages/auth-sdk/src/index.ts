@@ -36,6 +36,11 @@ export {
 export { ACCOUNT_STATES } from './account-states'
 export type { AccountState } from './account-states'
 export { readTokensFromCookies } from './cookies'
+export {
+  NATIVE_CLIENT_HEADER,
+  NATIVE_CLIENT_VALUE,
+  type NativeClientsOptions,
+} from './native-client'
 export type { EvaErrorMessages } from './error-messages'
 export { DEFAULT_ERROR_MESSAGES } from './error-messages'
 // Error codes + reasons (D-07/D-08 LOCKED)

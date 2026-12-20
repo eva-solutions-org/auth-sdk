@@ -341,12 +341,20 @@ const deleteAllSessionsRoute = createRoute({
  * ⚠ IMPORTANTE: montar en un parent `OpenAPIHono` (no `Hono` plano).
  * Si el parent es `new Hono()`, los paths NO aparecerán en el documento `/doc`.
  * Ver honojs/middleware#952 y docs/configuration.md sección "Variante OpenAPI".
+ *
+ * La spec describe solo el modo cookie. Con `nativeClients` los handlers también atienden el modo
+ * nativo (cuerpo `{ refreshToken }` en `/refresh` y `/logout`, tokens en el cuerpo de `/login` y
+ * `/refresh`), que NO figura en el documento OpenAPI: ver docs/api.md, "Modo nativo".
  */
 export function evaAuthOpenAPIRoutes(
   opts: EvaAuthOpenAPIRoutesOptions = {},
 ): OpenAPIHono {
   const h = buildAuthHandlers(opts)
-  const { getCode: getCodeGuard, login: loginGuard } = h.openApiGuards
+  const {
+    getCode: getCodeGuard,
+    login: loginGuard,
+    cookieOnly: cookieOnlyGuard,
+  } = h.openApiGuards
   // Hook del validador solo para get-code/login del SDK: sus 400 salen en el wire de la
   // variante plana en vez del ZodError. El resto de las rutas conserva el default.
   // Las rutas del SDK se identifican por haber pasado por su guarda (registrada con el
@@ -372,6 +380,11 @@ export function evaAuthOpenAPIRoutes(
       return guard.middleware(c, next)
     })
   }
+
+  // PATCH /me y POST /empresa-activa llevan cuerpo validado: en modo nativo el rechazo («No
+  // soportado en modo nativo») va antes del validador, como en la variante plana.
+  app.on('PATCH', '/me', cookieOnlyGuard)
+  app.on('POST', '/empresa-activa', cookieOnlyGuard)
 
   // Los handlers del factory retornan Promise<Response> — compatible en runtime con
   // RouteHandler<R>, pero TS no puede reconciliar el union type RouteConfigToTypedResponse.

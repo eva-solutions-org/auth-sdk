@@ -19,6 +19,21 @@
 
 ---
 
+## Modo nativo: clientes sin cookies
+
+Opt-in por consumidor (`nativeClients`, ver [api.md](api.md#modo-nativo-nativeclients)); apagado, el header `X-Eva-Client` no tiene ningún efecto.
+
+- **Sin autoridad ambiental, sin CSRF.** Una petición nativa no lee cookies: se autentica con el token que la propia app envía (Bearer o cuerpo). Una web ajena no tiene ese token.
+- **Una web no puede usar el header para saltarse protecciones.** El modo nativo se acepta solo sin `Origin` o con un `Origin` de `nativeClients.origins`; con cualquier otro es 403, también en `GET`. Sin el header, rigen las reglas de cookies y de `allowedOrigins`.
+- **`nativeClients.origins` solo admite orígenes de apps empaquetadas**, y el SDK lo hace cumplir al construir (lanza): esquemas propios (`tauri://localhost`, `capacitor://localhost`) o http(s) con host `localhost` o `tauri.localhost`, con cualquier puerto (`http://tauri.localhost`, `https://tauri.localhost` si la app usa `useHttpsScheme`, `https://localhost` / `http://localhost` en Capacitor Android por su `androidScheme`). Cualquier otro host http(s), o un esquema especial que no es de app (`ws`, `wss`, `ftp`, `file`), lanza: una web listada ahí recibiría los tokens en el cuerpo de la respuesta, fuera de HttpOnly y al alcance de su JavaScript. Ojo: `https://localhost` / `http://localhost` también puede tenerlo un servidor web local de la misma máquina; sin el token, que solo tiene la app, no obtiene nada. `allowedOrigins` (CSRF de las cookies) no tiene esta restricción: sí admite webs.
+- **El `Origin` no autentica a la app.** Una app Tauri es un cliente público: cualquier proceso puede enviar el header sin `Origin`. Lo que protege la sesión es el token, no el origen; guárdalo en el keychain o keystore del sistema desde la capa nativa, no en el JavaScript de la WebView.
+- **Mismas validaciones de token.** El Bearer pasa por `verifyAccessToken` (ES256, `iss`, `aud`, `client_id`, `typ`, `kid` `usr-`, JWKS). Vencido o inválido: 401 sin refresh implícito; JWKS inaccesible: 503.
+- **Nunca cae al flujo de cookies.** Con el header nativo, una cookie válida sin Bearer ni cuerpo es 401; las rutas no soportadas responden 400.
+- **Tokens fuera de los logs** y respuestas con `Cache-Control: no-store`.
+- **Rotación**: Auth acepta el refresh anterior 10 s tras rotar y borra la sesión si se reusa fuera de esa ventana. El refresh nativo gasta como máximo 3 s en total en el BFF (token de servicio del reenvío de IP incluido; el refresh nativo no se deduplica, así que nunca espera a otra petición) y el cliente usa 4 s de timeout por intento, de modo que el reintento con el mismo token cabe en la ventana. Si el reintento también falla, el cliente conserva el token y reintenta más tarde con backoff: pedir OTP solo ante sesión muerta (401 de Auth, 403 «Cuenta no activa» / «Producto no habilitado», 400 «Formato de refresh token inválido»). Conservarlo no empeora nada: el sucesor es determinista y un reuso fuera de la ventana da 401.
+
+---
+
 ## JWT Verification
 
 Verificación local con **ES256** (ECDSA P-256) usando jose v6.
@@ -56,7 +71,7 @@ Mientras el endpoint JWKS esté online: re-fetch transparente tras expiración d
 
 `Map<string, Promise>` a nivel de módulo en `refresh-dedup.ts`, keyed por `refreshToken`. Si múltiples requests llegan con access token expirado, solo una ejecuta el refresh. Las demás esperan el resultado. → [ADR-004](decisions.md)
 
-Aplica en: `hono/middleware.ts`, `hono/auth-routes.ts`, `generic/verify.ts` (todos consumen `refresh-dedup.ts`).
+Aplica solo al modo cookie: `hono/middleware.ts` (`evaAuth`), el refresh por cookie de `auth-handlers.ts` y `generic/verify.ts` (todos consumen `refresh-dedup.ts`). El refresh nativo no se deduplica (ver "Modo nativo" arriba).
 
 ### JWKS fetch
 

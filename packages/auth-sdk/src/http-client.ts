@@ -37,6 +37,8 @@ type FetchOptions = {
   extraHeaders?: Record<string, string>
   /** La respuesta reemite solo el access token (`x-eva-new-access-token`); el refresh no rota. */
   reissuesAccessTokenOnly?: boolean
+  /** Espera máxima a Auth; por defecto 10 s. */
+  timeoutMs?: number
 }
 
 const extractTokens = (headers: Headers): TokenPair | undefined => {
@@ -56,6 +58,7 @@ const authFetch = async <T>(
     refreshToken,
     body,
     extraHeaders,
+    timeoutMs = AUTH_SERVICE_TIMEOUT,
   } = options
 
   const headers: Record<string, string> = {
@@ -70,7 +73,7 @@ const authFetch = async <T>(
     const res = await fetch(`${getAuthServiceUrl()}${path}`, {
       method,
       headers,
-      signal: AbortSignal.timeout(AUTH_SERVICE_TIMEOUT),
+      signal: AbortSignal.timeout(timeoutMs),
       ...(body ? { body: JSON.stringify(body) } : {}),
     })
 
@@ -209,14 +212,20 @@ const setActiveEmpresa = (
     ...(extraHeaders && { extraHeaders }),
   })
 
+/**
+ * `options.timeoutMs` acorta la espera a Auth (por defecto 10 s). El modo nativo lo usa para no
+ * quedarse esperando más que la ventana de gracia de 10 s del refresh de Auth.
+ */
 const refresh = (
   params: { refreshToken: string },
   extraHeaders?: Record<string, string>,
+  options?: { timeoutMs?: number },
 ): Promise<Result<{ user: { id: string }; tokens?: TokenPair }>> =>
   authFetch(apiPath(AUTH_ROUTES.refresh), {
     method: 'POST',
     refreshToken: params.refreshToken,
     ...(extraHeaders && { extraHeaders }),
+    ...(options?.timeoutMs !== undefined && { timeoutMs: options.timeoutMs }),
   })
 
 const logout = (

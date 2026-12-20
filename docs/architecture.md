@@ -54,6 +54,21 @@ Comunicación con el navegador del usuario:
 
 ---
 
+## Flujo nativo (opt-in, `nativeClients`)
+
+Para apps empaquetadas (Tauri, Capacitor) cuyas cookies no viajan al BFF. Apagado por defecto; el flujo de arriba no cambia.
+
+1. La app envía `X-Eva-Client: native` en `POST /auth/login` (sin `Origin` o con uno de `nativeClients.origins`; otro es 403).
+2. El SDK habla con el Auth Service igual que en el flujo de cookies (los tokens vuelven en headers).
+3. En vez de cookies, el SDK responde con `{ user, accessToken, refreshToken, expiresIn }` en el cuerpo y `Cache-Control: no-store`.
+4. La app guarda el par en almacenamiento seguro y llama a las rutas protegidas con `Authorization: Bearer <access>` más el header nativo.
+5. `evaAuth({ nativeClients })` verifica el Bearer localmente con el JWKS: sin cookies, sin refresh implícito. Vencido: 401.
+6. La app hace `POST /auth/refresh` con `{ refreshToken }`: el BFF gasta como máximo 3 s y devuelve el par rotado en el cuerpo.
+
+Detalle del contrato y de los status: [api.md](api.md#modo-nativo-nativeclients).
+
+---
+
 ## Lo que el consumidor NO hace
 
 - No configura cookies
